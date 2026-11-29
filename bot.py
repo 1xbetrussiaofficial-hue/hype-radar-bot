@@ -18,6 +18,20 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 BOT_WALLET_KEY = os.environ.get("BOT_WALLET_KEY")          # clé privée du wallet DÉDIÉ au bot
 RPC_URL = os.environ.get("RPC_URL") or "https://api.mainnet-beta.solana.com"
 X_URL = os.environ.get("X_URL", "")                        # lien de ton compte X (optionnel)
+X_BEARER = os.environ.get("X_BEARER_TOKEN")                # Bearer Token de l'API X (optionnel)
+
+# Comptes X surveillés (modifie la liste comme tu veux, sans le @)
+X_ACCOUNTS = [
+    "elonmusk",
+    "realDonaldTrump",
+    "WatcherGuru",
+    "zachxbt",
+    "cz_binance",
+    "a1lon9",          # co-fondateur de Pump.fun
+    "blknoiz06",       # Ansem, gros influenceur memecoins
+    "MustStopMurad",   # influenceur memecoins
+]
+X_MAX_AGE = 2 * 3600   # on ignore les tweets de plus de 2 h
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL = "openai/gpt-oss-120b"
@@ -34,10 +48,21 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (HypeRadarBot; +https://github.com)"}
 
 GOOGLE_NEWS_QUERIES = [
     "Elon Musk",
+    "Elon Musk tweet",
+    "Musk posts on X",
+    "Trump Truth Social post",
     "Trump crypto",
     "SEC crypto",
     "crypto hack",
+    "memecoin",
+    "viral tweet",
     "goes viral",
+]
+
+# Flux gratuits des posts de Trump sur Truth Social (si l'un est bloqué, le bot l'ignore)
+EXTRA_FEEDS = [
+    ("https://trumpstruth.org/feed", "Truth Social (Trump)"),
+    ("https://truthsocial.com/@realDonaldTrump.rss", "Truth Social (Trump)"),
 ]
 BAD_WORDS = ["price prediction", "technical analysis", "how to buy", "price analysis", "sponsored"]
 
@@ -54,6 +79,7 @@ def load_state():
         "alerts": [a for a in data.pop("_alerts", []) if now - a[1] < 24 * 3600],
         "pending": {k: v for k, v in data.pop("_pending", {}).items() if now - v.get("ts", 0) < PENDING_TTL},
         "offset": data.pop("_tg_offset", 0),
+        "x": data.pop("_x", {}) or {},
         "seen": {k: v for k, v in data.items() if isinstance(v, (int, float)) and now - v < SEEN_TTL},
     }
     return state
@@ -64,6 +90,7 @@ def save_state(state):
     data["_alerts"] = state["alerts"]
     data["_pending"] = state["pending"]
     data["_tg_offset"] = state["offset"]
+    data["_x"] = state["x"]
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f)
 
@@ -131,6 +158,11 @@ def get_news():
         url = ("https://news.google.com/rss/search?q="
                + requests.utils.quote(f"{q} when:1h") + "&hl=en-US&gl=US&ceid=US:en")
         articles += get_rss(url, "Google News", limit=5)
+    for url, source in EXTRA_FEEDS:
+        for a in get_rss(url, source, limit=5):
+            # les posts Truth Social n'ont souvent pas de vrai titre : on garde le texte
+            a["title"] = "Post de Trump : " + re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", a["title"])).strip()[:280]
+            articles.append(a)
 
     clean, keys = [], set()
     for a in articles:
@@ -143,6 +175,91 @@ def get_news():
         a["key"] = k
         clean.append(a)
     return clean
+
+
+# ---------- Tweets des comptes influents (API X) ----------
+def x_get(path, params):
+    try:
+        res = requests.get("https://api.x.com/2" + path, params=params,
+                           headers={"Authorization": f"Bearer {X_BEARER}"}, timeout=15)
+        try:
+            return res.status_code, res.json()
+        except ValueError:
+            return res.status_code, {}
+    except Exception as e:
+        print(f"⚠️ Erreur API X : {e}")
+        return 0, {}
+
+
+def x_problem(state, status, data):
+    """Prévient sur Telegram (max 1 fois par jour) si l'API X ne marche pas."""
+    print(f"⚠️ API X a répondu {status} : {str(data)[:200]}")
+    if time.time() - state["x"].get("warned", 0) > 24 * 3600:
+        state["x"]["warned"] = time.time()
+        reason = {401: "clé (Bearer Token) invalide",
+                  402: "crédits épuisés ou limite de dépense atteinte",
+                  403: "accès refusé (vérifie ton app dans la console X)"}.get(status, f"erreur {status}")
+        send_text(f"⚠️ <b>API X :</b> {reason}.\nLe bot continue avec Google News en attendant.")
+
+
+def get_tweets(state):
+    if not X_BEARER:
+        return []
+    from datetime import datetime, timezone
+
+    xs = state["x"]
+    ids = xs.setdefault("ids", {})
+    since = xs.setdefault("since", {})
+
+    # 1) Identifiants des comptes (récupérés une seule fois, puis gardés en mémoire)
+    missing = [u for u in X_ACCOUNTS if u.lower() not in ids]
+    if missing:
+        status, data = x_get("/users/by", {"usernames": ",".join(missing)})
+        if status != 200:
+            x_problem(state, status, data)
+            return []
+        for user in data.get("data", []):
+            ids[user["username"].lower()] = user["id"]
+
+    # 2) Nouveaux tweets originaux (sans réponses ni retweets) de chaque compte
+    tweets = []
+    now = time.time()
+    for u in X_ACCOUNTS:
+        uid = ids.get(u.lower())
+        if not uid:
+            continue
+        params = {"max_results": 5, "exclude": "replies,retweets", "tweet.fields": "created_at"}
+        if since.get(u.lower()):
+            params["since_id"] = since[u.lower()]
+        status, data = x_get(f"/users/{uid}/tweets", params)
+        if status == 429:
+            print("⏳ Limite de l'API X atteinte, on reprendra au prochain passage.")
+            break
+        if status != 200:
+            x_problem(state, status, data)
+            break
+        items = data.get("data", [])
+        if items:
+            since[u.lower()] = max((t["id"] for t in items), key=int)
+        for t in items:
+            try:
+                created = datetime.fromisoformat(t["created_at"].replace("Z", "+00:00")).timestamp()
+            except Exception:
+                created = now
+            if now - created > X_MAX_AGE:
+                continue
+            text = re.sub(r"https?://\S+", "", t.get("text", ""))
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) < 15:   # tweet sans vrai texte (juste une image ou un lien)
+                continue
+            tweets.append({
+                "title": f"Tweet de @{u} : {text[:280]}",
+                "link": f"https://x.com/{u}/status/{t['id']}",
+                "source": f"X (@{u})",
+                "key": "x" + t["id"],
+            })
+    print(f"🐦 {len(tweets)} nouveau(x) tweet(s) récent(s) des comptes surveillés.")
+    return tweets
 
 
 # ---------- Analyse IA ----------
@@ -268,15 +385,32 @@ def check_dexscreener(name, ticker):
         return "🆕 Rien de similaire sur Solana. Terrain libre."
 
     now_ms = time.time() * 1000
-    recent = [p for p in pairs.values() if now_ms - (p.get("pairCreatedAt") or 0) < 24 * 3600 * 1000]
-    top = sorted(pairs.values(), key=lambda p: float((p.get("volume") or {}).get("h24") or 0), reverse=True)[:3]
-    best_vol = float((top[0].get("volume") or {}).get("h24") or 0)
+    day_ms = 24 * 3600 * 1000
 
-    lines = [f"{len(pairs)} token(s) similaire(s) sur Solana, dont {len(recent)} créé(s) dans les dernières 24 h."]
-    if best_vol > 10000:
-        lines.append("🔥 Déjà tendance.")
-    if len(recent) >= 3:
+    def vol(p):
+        return float((p.get("volume") or {}).get("h24") or 0)
+
+    def age_ms(p):
+        return now_ms - (p.get("pairCreatedAt") or 0)
+
+    # Seuls les tokens de moins de 7 jours peuvent être liés à la news.
+    # Les anciens (ex : PancakeSwap $CAKE) ne sont que des homonymes.
+    recent_24h = [p for p in pairs.values() if age_ms(p) < day_ms]
+    recent_7d = [p for p in pairs.values() if age_ms(p) < 7 * day_ms]
+    old = [p for p in pairs.values() if age_ms(p) >= 7 * day_ms]
+
+    lines = [f"{len(pairs)} token(s) au nom proche sur Solana : "
+             f"{len(recent_24h)} créé(s) dans les dernières 24 h, {len(old)} ancien(s) sans lien avec la news."]
+    if any(vol(p) > 10000 for p in recent_7d):
+        lines.append("🔥 Un token récent sur ce sujet est déjà tendance : probablement trop tard.")
+    elif len(recent_24h) >= 3:
         lines.append("🏃 Les bots sont déjà dessus : probablement trop tard.")
+    else:
+        lines.append("✅ Aucun token récent ne domine ce sujet : terrain libre.")
+
+    # On montre d'abord les tokens récents (les vrais concurrents), puis les anciens
+    top = sorted(recent_7d, key=vol, reverse=True)[:3]
+    top += sorted(old, key=vol, reverse=True)[:3 - len(top)]
 
     lines.append("\n<b>Top 3 à checker :</b>")
     for i, p in enumerate(top, 1):
@@ -532,7 +666,8 @@ def main():
     process_updates(state)
     save_state(state)
 
-    articles = [a for a in get_news() if a["key"] not in state["seen"]]
+    # Les tweets passent en premier : c'est là que le buzz commence
+    articles = [a for a in get_tweets(state) + get_news() if a["key"] not in state["seen"]]
     print(f"🔎 {len(articles)} nouvelle(s) news à analyser.")
 
     alerts = 0
