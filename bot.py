@@ -148,8 +148,8 @@ Score 0 obligatoire pour les tragédies avec des victimes (morts, attentats, cat
 
 Si score >= 7, propose :
 - "why" : pourquoi ça peut marcher, en 1 phrase courte en français.
-- "name" : nom de memecoin degen, max 3 mots (vocabulaire : Rekt, Fud, Dump, Moon, Inu, Chad...). Ne présente jamais le token comme "officiel" d'une vraie personne ou marque.
-- "ticker" : 3 à 6 lettres majuscules, précédé de $.
+- "name" : nom de memecoin degen, max 3 mots, qui fait référence au DÉTAIL DRÔLE ou unique de CETTE news précise (ex : "Musk envoie 1 million de satellites IA" -> "Space Server Farm"), pas juste au nom de la personne. Interdit : noms génériques comme "MuskMoon", "Trump Coin", "Elon Inu". Ne présente jamais le token comme "officiel" d'une vraie personne ou marque.
+- "ticker" : 3 à 6 lettres majuscules, précédé de $, lié au détail de la news. Interdit : $MUSK, $ELON, $TRUMP, $SEC, $BTC ou tout ticker générique déjà utilisé par des centaines de tokens.
 
 Réponds UNIQUEMENT en JSON :
 {"score": 0, "why": "", "name": "", "ticker": ""}"""
@@ -209,34 +209,79 @@ def dex_search(query):
     return []
 
 
+def _tokens(text):
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def is_similar(pair, name, ticker):
+    """Garde seulement les tokens dont le nom ou le ticker ressemble vraiment au nôtre."""
+    base = pair.get("baseToken", {})
+    symbol = base.get("symbol", "").upper()
+    if symbol == ticker:
+        return True
+    our_words = _tokens(name) | {ticker.lower()}
+    their_words = _tokens(base.get("name", "")) | _tokens(symbol)
+    return bool(our_words & their_words)
+
+
+def age_text(created_ms):
+    if not created_ms:
+        return "âge ?"
+    hours = (time.time() * 1000 - created_ms) / 3600000
+    if hours < 1:
+        return f"{int(hours * 60)} min"
+    if hours < 48:
+        return f"{int(hours)} h"
+    return f"{int(hours / 24)} j"
+
+
 def check_dexscreener(name, ticker):
+    ticker = ticker.replace("$", "").upper()
     pairs = {}
-    for q in {ticker.replace("$", ""), name}:
+    for q in {ticker, name}:
         for p in dex_search(q):
-            if p.get("chainId") == "solana" and p.get("pairAddress"):
-                pairs[p["pairAddress"]] = p
+            addr = p.get("baseToken", {}).get("address")
+            if p.get("chainId") == "solana" and addr and is_similar(p, name, ticker):
+                # un seul résultat par token (on garde la paire avec le plus de volume)
+                vol = float((p.get("volume") or {}).get("h24") or 0)
+                if addr not in pairs or vol > float((pairs[addr].get("volume") or {}).get("h24") or 0):
+                    pairs[addr] = p
 
     if not pairs:
         return "🆕 Rien de similaire sur Solana. Terrain libre."
 
     now_ms = time.time() * 1000
     recent = [p for p in pairs.values() if now_ms - (p.get("pairCreatedAt") or 0) < 24 * 3600 * 1000]
-    best = max(pairs.values(), key=lambda p: float((p.get("volume") or {}).get("h24") or 0))
-    vol = float((best.get("volume") or {}).get("h24") or 0)
-    best_name = html.escape(best.get("baseToken", {}).get("name", "Inconnu"))
+    top = sorted(pairs.values(), key=lambda p: float((p.get("volume") or {}).get("h24") or 0), reverse=True)[:3]
+    best_vol = float((top[0].get("volume") or {}).get("h24") or 0)
 
     lines = [f"{len(pairs)} token(s) similaire(s) sur Solana, dont {len(recent)} créé(s) dans les dernières 24 h."]
-    if vol > 10000:
-        lines.append(f"🔥 Déjà tendance : {best_name} | Vol 24h : ${vol:,.0f}")
-    else:
-        lines.append(f"⚠️ Le plus actif : {best_name} | Vol 24h : ${vol:,.0f}")
+    if best_vol > 10000:
+        lines.append("🔥 Déjà tendance.")
     if len(recent) >= 3:
         lines.append("🏃 Les bots sont déjà dessus : probablement trop tard.")
+
+    lines.append("\n<b>Top 3 à checker :</b>")
+    for i, p in enumerate(top, 1):
+        base = p.get("baseToken", {})
+        addr = base["address"]
+        vol = float((p.get("volume") or {}).get("h24") or 0)
+        mcap = float(p.get("marketCap") or p.get("fdv") or 0)
+        lines.append(
+            f"{i}. <b>{html.escape(base.get('name', '?'))}</b> (${html.escape(base.get('symbol', '?'))}) "
+            f"| {age_text(p.get('pairCreatedAt'))} | Vol 24h ${vol:,.0f} | MC ${mcap:,.0f}\n"
+            f"<code>{addr}</code>\n"
+            f"<a href=\"https://pump.fun/coin/{addr}\">Pump.fun</a> · "
+            f"<a href=\"{html.escape(p.get('url', ''), quote=True)}\">DexScreener</a>"
+        )
     return "\n".join(lines)
 
 
 # ---------- Image et Telegram ----------
 def get_og_image(url):
+    # Les liens Google News ne mènent pas à l'article : on obtiendrait juste le logo Google News
+    if "news.google.com" in url:
+        return None
     try:
         res = requests.get(url, headers=HEADERS, timeout=10, allow_redirects=True)
         match = re.search(r'<meta[^>]*property=["\']og:image["\'][^>]*content=["\'](.*?)["\']', res.text)
