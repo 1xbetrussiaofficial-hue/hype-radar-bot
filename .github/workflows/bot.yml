@@ -2,11 +2,11 @@ name: HypeRadarBot
 
 on:
   schedule:
-    - cron: '*/5 * * * *'   # toutes les 5 minutes (repo PRIVÉ : mets '*/30 * * * *')
+    - cron: '*/5 * * * *'   # toutes les 5 minutes
   workflow_dispatch:
 
 permissions:
-  contents: write   # nécessaire pour sauvegarder seen.json (anti-doublons)
+  contents: write   # nécessaire pour sauvegarder seen.json
 
 concurrency:
   group: hyperadar
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +33,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          BOT_WALLET_KEY: ${{ secrets.BOT_WALLET_KEY }}
+          RPC_URL: ${{ secrets.RPC_URL }}
+          X_URL: ${{ secrets.X_URL }}
         run: python bot.py
 
       - name: Save seen.json
