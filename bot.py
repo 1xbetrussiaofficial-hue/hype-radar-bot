@@ -4,6 +4,7 @@ import re
 import json
 import time
 import html
+import base64
 import hashlib
 import requests
 import feedparser
@@ -12,21 +13,25 @@ sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
 # --- Configuration ---
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+CHAT_ID = str(os.environ.get("TELEGRAM_CHAT_ID", ""))
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+BOT_WALLET_KEY = os.environ.get("BOT_WALLET_KEY")          # clé privée du wallet DÉDIÉ au bot
+RPC_URL = os.environ.get("RPC_URL") or "https://api.mainnet-beta.solana.com"
+X_URL = os.environ.get("X_URL", "")                        # lien de ton compte X (optionnel)
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL = "openai/gpt-oss-120b"
+TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "8"))  # alerte seulement si score >= 8/10
 MAX_ALERTS = 3          # max d'alertes par passage
 MAX_ANALYSES = 20       # max d'appels Groq par passage (protège le quota gratuit)
 SEEN_FILE = "seen.json"
 SEEN_TTL = 3 * 24 * 3600  # on oublie les news après 3 jours
+PENDING_TTL = 24 * 3600   # un bouton "Lancer" reste valable 24 h
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (HypeRadarBot; +https://github.com)"}
 
-# Sujets surveillés sur Google News (news de la dernière heure, médias US)
 GOOGLE_NEWS_QUERIES = [
     "Elon Musk",
     "Trump crypto",
@@ -37,23 +42,28 @@ GOOGLE_NEWS_QUERIES = [
 BAD_WORDS = ["price prediction", "technical analysis", "how to buy", "price analysis", "sponsored"]
 
 
-# ---------- Mémoire anti-doublons ----------
-def load_seen():
-    """Renvoie (news déjà vues, titres des alertes déjà envoyées)."""
+# ---------- Mémoire (news vues, alertes, tokens en attente) ----------
+def load_state():
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
-        return {}, []
+        data = {}
     now = time.time()
-    alerts = [a for a in data.pop("_alerts", []) if now - a[1] < 24 * 3600]
-    seen = {k: v for k, v in data.items() if isinstance(v, (int, float)) and now - v < SEEN_TTL}
-    return seen, alerts
+    state = {
+        "alerts": [a for a in data.pop("_alerts", []) if now - a[1] < 24 * 3600],
+        "pending": {k: v for k, v in data.pop("_pending", {}).items() if now - v.get("ts", 0) < PENDING_TTL},
+        "offset": data.pop("_tg_offset", 0),
+        "seen": {k: v for k, v in data.items() if isinstance(v, (int, float)) and now - v < SEEN_TTL},
+    }
+    return state
 
 
-def save_seen(seen, alerts):
-    data = dict(seen)
-    data["_alerts"] = alerts
+def save_state(state):
+    data = dict(state["seen"])
+    data["_alerts"] = state["alerts"]
+    data["_pending"] = state["pending"]
+    data["_tg_offset"] = state["offset"]
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f)
 
@@ -122,7 +132,6 @@ def get_news():
                + requests.utils.quote(f"{q} when:1h") + "&hl=en-US&gl=US&ceid=US:en")
         articles += get_rss(url, "Google News", limit=5)
 
-    # Filtre de base + doublons dans le même passage
     clean, keys = [], set()
     for a in articles:
         if any(w in a["title"].lower() for w in BAD_WORDS):
@@ -150,9 +159,11 @@ Si score >= 7, propose :
 - "why" : pourquoi ça peut marcher, en 1 phrase courte en français.
 - "name" : nom de memecoin degen, max 3 mots, qui fait référence au DÉTAIL DRÔLE ou unique de CETTE news précise (ex : "Musk envoie 1 million de satellites IA" -> "Space Server Farm"), pas juste au nom de la personne. Interdit : noms génériques comme "MuskMoon", "Trump Coin", "Elon Inu". Ne présente jamais le token comme "officiel" d'une vraie personne ou marque.
 - "ticker" : 3 à 6 lettres majuscules, précédé de $, lié au détail de la news. Interdit : $MUSK, $ELON, $TRUMP, $SEC, $BTC ou tout ticker générique déjà utilisé par des centaines de tokens.
+- "description" : description du token en ANGLAIS, 1 ou 2 phrases drôles sur la news. Aucune promesse de gains (pas de "100x", "moon guaranteed"...). Termine par "Just a meme."
+- "image_prompt" : description en ANGLAIS d'un logo de memecoin à dessiner : une mascotte cartoon INVENTÉE qui représente le détail drôle de la news, style sticker, couleurs vives, fond uni. Interdit : visage ou ressemblance d'une vraie personne, logos de marques ou d'équipes, texte dans l'image.
 
 Réponds UNIQUEMENT en JSON :
-{"score": 0, "why": "", "name": "", "ticker": ""}"""
+{"score": 0, "why": "", "name": "", "ticker": "", "description": "", "image_prompt": ""}"""
 
 
 def analyze_news(title):
@@ -169,7 +180,7 @@ def analyze_news(title):
     for attempt in range(2):
         try:
             res = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=30)
-            if res.status_code == 429:  # limite gratuite atteinte : on attend et on réessaie une fois
+            if res.status_code == 429:
                 print("⏳ Limite Groq, pause 20 s...")
                 time.sleep(20)
                 continue
@@ -189,12 +200,19 @@ def validate_ai(result):
         score = int(result.get("score", 0))
     except (TypeError, ValueError):
         return None
-    name = str(result.get("name", "")).strip()[:40]
+    name = str(result.get("name", "")).strip()[:32]
     why = str(result.get("why", "")).strip()[:300]
-    ticker = re.sub(r"[^A-Z0-9]", "", str(result.get("ticker", "")).upper())[:8]
+    ticker = re.sub(r"[^A-Z0-9]", "", str(result.get("ticker", "")).upper())[:10]
+    description = str(result.get("description", "")).strip()[:400]
+    image_prompt = str(result.get("image_prompt", "")).strip()[:400]
     if score < MIN_SCORE or not name or len(ticker) < 2:
         return {"score": score}
-    return {"score": score, "why": why, "name": name, "ticker": "$" + ticker}
+    if not image_prompt:
+        image_prompt = f"cute cartoon mascot representing '{name}', sticker style, bright colors, plain background"
+    if not description:
+        description = f"{name}: the internet's favorite joke of the day. Just a meme."
+    return {"score": score, "why": why, "name": name, "ticker": "$" + ticker,
+            "description": description, "image_prompt": image_prompt}
 
 
 # ---------- Vérification DexScreener ----------
@@ -242,7 +260,6 @@ def check_dexscreener(name, ticker):
         for p in dex_search(q):
             addr = p.get("baseToken", {}).get("address")
             if p.get("chainId") == "solana" and addr and is_similar(p, name, ticker):
-                # un seul résultat par token (on garde la paire avec le plus de volume)
                 vol = float((p.get("volume") or {}).get("h24") or 0)
                 if addr not in pairs or vol > float((pairs[addr].get("volume") or {}).get("h24") or 0):
                     pairs[addr] = p
@@ -277,37 +294,82 @@ def check_dexscreener(name, ticker):
     return "\n".join(lines)
 
 
-# ---------- Image et Telegram ----------
-def get_og_image(url):
-    # Les liens Google News ne mènent pas à l'article : on obtiendrait juste le logo Google News
-    if "news.google.com" in url:
-        return None
+# ---------- Telegram ----------
+def tg(method, payload=None, files=None, timeout=20):
+    """Appelle l'API Telegram. Renvoie le champ 'result' ou None."""
     try:
-        res = requests.get(url, headers=HEADERS, timeout=10, allow_redirects=True)
-        match = re.search(r'<meta[^>]*property=["\']og:image["\'][^>]*content=["\'](.*?)["\']', res.text)
-        if match:
-            return html.unescape(match.group(1))
-    except Exception:
-        pass
+        if files:
+            res = requests.post(f"{TG_API}/{method}", data=payload, files=files, timeout=timeout)
+        else:
+            res = requests.post(f"{TG_API}/{method}", json=payload or {}, timeout=timeout)
+        data = res.json()
+        if not data.get("ok"):
+            print(f"⚠️ Telegram {method} : {str(data)[:200]}")
+            return None
+        return data.get("result")
+    except Exception as e:
+        print(f"⚠️ Erreur Telegram {method} : {e}")
+        return None
+
+
+def send_text(text, reply_markup=None):
+    payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
+               "link_preview_options": {"is_disabled": True}}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return tg("sendMessage", payload)
+
+
+def generate_image(prompt):
+    """Génère un logo avec Pollinations (gratuit, sans clé). Renvoie les octets de l'image ou None."""
+    url = ("https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt)
+           + "?width=512&height=512&nologo=true&seed=" + str(int(time.time()) % 100000))
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=90)
+        if res.status_code == 200 and res.headers.get("content-type", "").startswith("image"):
+            return res.content
+        print(f"⚠️ Génération d'image : {res.status_code}")
+    except Exception as e:
+        print(f"⚠️ Erreur génération d'image : {e}")
     return None
 
 
-def telegram(method, payload):
+def download_tg_file(file_id):
+    info = tg("getFile", {"file_id": file_id})
+    if not info or not info.get("file_path"):
+        return None
     try:
-        res = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}", json=payload, timeout=15)
-        if res.status_code != 200:
-            print(f"⚠️ Telegram {method} : {res.status_code} {res.text[:200]}")
-        return res.status_code == 200
+        res = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{info['file_path']}", timeout=30)
+        if res.status_code == 200:
+            return res.content
     except Exception as e:
-        print(f"⚠️ Erreur Telegram : {e}")
-        return False
+        print(f"⚠️ Erreur téléchargement image Telegram : {e}")
+    return None
 
 
-def send_alert(article, ai):
+def send_alert(article, ai, state):
     print(f"🔎 DexScreener pour {ai['ticker']}...")
     dex = check_dexscreener(ai["name"], ai["ticker"])
     e = html.escape
+    pid = article["key"]
+    pending = {
+        "ts": time.time(), "status": "new", "name": ai["name"], "ticker": ai["ticker"],
+        "description": ai["description"], "title": article["title"], "file_id": None, "msg_ids": [],
+    }
 
+    # 1) Aperçu de l'image générée
+    print("🎨 Génération de l'image...")
+    img = generate_image(ai["image_prompt"])
+    if img:
+        r = tg("sendPhoto", {
+            "chat_id": CHAT_ID,
+            "caption": "🎨 Image proposée pour le token. Pour la remplacer, réponds à ce message (ou à l'alerte) avec ta propre image.",
+        }, files={"photo": ("token.png", img)}, timeout=60)
+        if r:
+            pending["file_id"] = r["photo"][-1]["file_id"]
+            pending["msg_ids"].append(r["message_id"])
+
+    # 2) Alerte avec bouton
     text = (
         f"🚨 <b>ALERTE MEMECOIN</b> ({ai['score']}/10)\n\n"
         f"<b>La news :</b> {e(article['title'])}\n"
@@ -315,25 +377,147 @@ def send_alert(article, ai):
         f"<b>Pourquoi ça marche :</b> {e(ai['why'])}\n\n"
         f"💡 <b>Création du token</b>\n"
         f"<b>Nom :</b> <code>{e(ai['name'])}</code>\n"
-        f"<b>Ticker :</b> <code>{e(ai['ticker'])}</code>\n\n"
-        f"📊 <b>On-chain check</b>\n{dex}\n\n"
+        f"<b>Ticker :</b> <code>{e(ai['ticker'])}</code>\n"
+        f"<b>Description :</b> {e(ai['description'])}\n"
+        + ("" if img else "⚠️ Image non générée : réponds à cette alerte avec ton image avant de lancer.\n")
+        + f"\n📊 <b>On-chain check</b>\n{dex}\n\n"
         f"🔗 <a href=\"{e(article['link'], quote=True)}\">Lire l'article</a>"
     )
-
-    image_url = get_og_image(article["link"])
-    if image_url:
-        telegram("sendPhoto", {
-            "chat_id": CHAT_ID,
-            "photo": image_url,
-            "caption": "🎨 Image de l'article : pour l'inspiration seulement. Crée un visuel original pour le token.",
-        })
-    if telegram("sendMessage", {
-        "chat_id": CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "link_preview_options": {"is_disabled": True},
-    }):
+    markup = {"inline_keyboard": [[{"text": "🚀 Lancer sur Pump.fun", "callback_data": f"launch:{pid}"}]]} \
+        if BOT_WALLET_KEY else None
+    r = send_text(text, markup)
+    if r:
+        pending["msg_ids"].append(r["message_id"])
+        state["pending"][pid] = pending
         print("✅ Alerte envoyée.")
+
+
+# ---------- Boutons et images envoyées par toi ----------
+def process_updates(state):
+    updates = tg("getUpdates", {"offset": state["offset"], "timeout": 0,
+                                "allowed_updates": ["message", "callback_query"]}) or []
+    for u in updates:
+        state["offset"] = u["update_id"] + 1
+
+        cb = u.get("callback_query")
+        if cb:
+            chat = str(cb.get("message", {}).get("chat", {}).get("id", ""))
+            data = cb.get("data", "")
+            if chat != CHAT_ID or not data.startswith("launch:"):
+                continue
+            pid = data.split(":", 1)[1]
+            p = state["pending"].get(pid)
+            if not p:
+                tg("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Alerte expirée (plus de 24 h)."})
+            elif p["status"] == "done":
+                tg("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Déjà lancé !"})
+            else:
+                p["status"] = "queued"
+                tg("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "🚀 Lancement en cours..."})
+            continue
+
+        msg = u.get("message")
+        if msg and str(msg.get("chat", {}).get("id", "")) == CHAT_ID and msg.get("photo"):
+            replied = (msg.get("reply_to_message") or {}).get("message_id")
+            for pid, p in state["pending"].items():
+                if replied in p.get("msg_ids", []):
+                    p["file_id"] = msg["photo"][-1]["file_id"]
+                    send_text(f"🖼️ Image enregistrée pour <b>{html.escape(p['name'])}</b>. Appuie sur 🚀 Lancer quand tu es prêt.")
+                    break
+
+    for pid, p in state["pending"].items():
+        if p["status"] == "queued":
+            launch_token(p)
+
+
+# ---------- Création du token sur Pump.fun ----------
+def launch_token(p):
+    print(f"🚀 Lancement de {p['name']} ({p['ticker']})...")
+    send_text(f"⏳ Lancement de <b>{html.escape(p['name'])}</b> en cours...")
+
+    def fail(reason):
+        p["status"] = "failed"
+        print(f"❌ Échec du lancement : {reason}")
+        send_text(f"❌ Échec du lancement de <b>{html.escape(p['name'])}</b> :\n{html.escape(reason)}\n\n"
+                  f"Tu peux réappuyer sur 🚀 Lancer pour réessayer.")
+
+    try:
+        from solders.keypair import Keypair
+        from solders.transaction import VersionedTransaction
+    except ImportError:
+        return fail("bibliothèque 'solders' absente : ajoute-la dans requirements.txt.")
+
+    try:
+        signer = Keypair.from_base58_string(BOT_WALLET_KEY.strip())
+    except Exception:
+        return fail("clé privée BOT_WALLET_KEY invalide (format attendu : celui exporté par Phantom).")
+
+    if not p.get("file_id"):
+        return fail("pas d'image. Réponds à l'alerte avec une image, puis réappuie sur 🚀 Lancer.")
+    image = download_tg_file(p["file_id"])
+    if not image:
+        return fail("impossible de récupérer l'image depuis Telegram.")
+
+    # 1) Envoi de l'image et des infos sur le stockage IPFS de Pump.fun
+    symbol = p["ticker"].replace("$", "")
+    form = {"name": p["name"], "symbol": symbol, "description": p["description"], "showName": "true"}
+    if X_URL:
+        form["twitter"] = X_URL
+    try:
+        res = requests.post("https://pump.fun/api/ipfs", data=form,
+                            files={"file": ("token.png", image, "image/png")}, headers=HEADERS, timeout=60)
+        metadata_uri = res.json().get("metadataUri") if res.status_code == 200 else None
+    except Exception as e:
+        return fail(f"envoi IPFS impossible : {e}")
+    if not metadata_uri:
+        return fail(f"envoi IPFS refusé ({res.status_code}) : {res.text[:150]}")
+
+    # 2) Préparation de la transaction via PumpPortal (achat de départ = 0 : aucun investissement)
+    mint = Keypair()
+    try:
+        res = requests.post("https://pumpportal.fun/api/trade-local", json={
+            "publicKey": str(signer.pubkey()),
+            "action": "create",
+            "tokenMetadata": {"name": p["name"], "symbol": symbol, "uri": metadata_uri},
+            "mint": str(mint.pubkey()),
+            "denominatedInSol": "true",
+            "amount": 0,
+            "slippage": 10,
+            "priorityFee": 0.00001,
+            "pool": "pump",
+        }, timeout=30)
+    except Exception as e:
+        return fail(f"PumpPortal injoignable : {e}")
+    if res.status_code != 200:
+        return fail(f"PumpPortal a refusé ({res.status_code}) : {res.text[:200]}")
+
+    # 3) Signature et envoi sur Solana
+    try:
+        tx = VersionedTransaction.from_bytes(res.content)
+        signed = VersionedTransaction(tx.message, [mint, signer])
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
+                   "params": [base64.b64encode(bytes(signed)).decode(),
+                              {"encoding": "base64", "preflightCommitment": "confirmed"}]}
+        rpc = requests.post(RPC_URL, json=payload, timeout=30).json()
+    except Exception as e:
+        return fail(f"signature ou envoi impossible : {e}")
+    if "error" in rpc:
+        err = json.dumps(rpc["error"])[:300]
+        hint = "\n💡 Il faut sans doute quelques centimes de SOL sur le wallet du bot pour les frais réseau." \
+            if "insufficient" in err.lower() or "0x1" in err else ""
+        return fail(f"Solana a refusé la transaction : {err}{hint}")
+
+    ca = str(mint.pubkey())
+    p["status"] = "done"
+    p["ca"] = ca
+    print(f"✅ Token créé : {ca}")
+    send_text(
+        f"✅ <b>{html.escape(p['name'])}</b> ({html.escape(p['ticker'])}) est en ligne !\n\n"
+        f"<b>CA :</b>\n<code>{ca}</code>\n\n"
+        f"<a href=\"https://pump.fun/coin/{ca}\">Voir sur Pump.fun</a> · "
+        f"<a href=\"https://solscan.io/tx/{rpc.get('result', '')}\">Transaction</a>\n\n"
+        f"La page peut mettre 1 à 2 minutes à apparaître. À toi de jouer pour la promo sur X ! 🪓"
+    )
 
 
 # ---------- Programme principal ----------
@@ -342,8 +526,13 @@ def main():
         print("❌ Secrets manquants (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GROQ_API_KEY).")
         return
 
-    seen, sent = load_seen()
-    articles = [a for a in get_news() if a["key"] not in seen]
+    state = load_state()
+
+    # D'abord : les boutons "Lancer" et les images que tu as envoyés depuis le dernier passage
+    process_updates(state)
+    save_state(state)
+
+    articles = [a for a in get_news() if a["key"] not in state["seen"]]
     print(f"🔎 {len(articles)} nouvelle(s) news à analyser.")
 
     alerts = 0
@@ -351,22 +540,22 @@ def main():
         if alerts >= MAX_ALERTS:
             break
         print(f"🧐 {article['title']}")
-        if same_story(article["title"], [t for t, _ in sent]):
-            seen[article["key"]] = time.time()
+        if same_story(article["title"], [t for t, _ in state["alerts"]]):
+            state["seen"][article["key"]] = time.time()
             print("🔁 Même histoire qu'une alerte déjà envoyée, ignorée.")
             continue
         ai = analyze_news(article["title"])
         if ai is None:
-            continue  # erreur : on ne marque pas comme vue, on réessaiera
-        seen[article["key"]] = time.time()
+            continue
+        state["seen"][article["key"]] = time.time()
         if "ticker" in ai:
-            send_alert(article, ai)
-            sent.append([article["title"], time.time()])
+            send_alert(article, ai, state)
+            state["alerts"].append([article["title"], time.time()])
             alerts += 1
         else:
             print(f"❌ Ignorée (score {ai['score']}/10).")
 
-    save_seen(seen, sent)
+    save_state(state)
     print(f"Fin : {alerts} alerte(s) envoyée(s).")
 
 
