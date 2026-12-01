@@ -273,7 +273,7 @@ Donne un score de potentiel memecoin de 0 à 10 :
 Score 0 obligatoire pour les tragédies avec des victimes (morts, attentats, catastrophes, maladies) : pas de memecoin sur le malheur des gens.
 
 Si score >= 7, propose :
-- "why" : pourquoi ça peut marcher, en 1 phrase courte en français.
+- "why" : pourquoi ça peut marcher, en 1 phrase courte, OBLIGATOIREMENT EN FRANÇAIS (jamais en anglais).
 - "name" : nom de memecoin degen, max 3 mots, qui fait référence au DÉTAIL DRÔLE ou unique de CETTE news précise (ex : "Musk envoie 1 million de satellites IA" -> "Space Server Farm"), pas juste au nom de la personne. Interdit : noms génériques comme "MuskMoon", "Trump Coin", "Elon Inu". Ne présente jamais le token comme "officiel" d'une vraie personne ou marque.
 - "ticker" : 3 à 6 lettres majuscules, précédé de $, lié au détail de la news. Interdit : $MUSK, $ELON, $TRUMP, $SEC, $BTC ou tout ticker générique déjà utilisé par des centaines de tokens.
 - "description" : description du token en ANGLAIS, 1 ou 2 phrases drôles sur la news. Aucune promesse de gains (pas de "100x", "moon guaranteed"...). Termine par "Just a meme."
@@ -305,11 +305,42 @@ def analyze_news(title):
                 print(f"⚠️ Groq a répondu {res.status_code} : {res.text[:200]}")
                 return None
             result = json.loads(res.json()["choices"][0]["message"]["content"])
-            return validate_ai(result)
+            ai = validate_ai(result)
+            if ai and ai.get("why") and looks_english(ai["why"]):
+                ai["why"] = to_french(ai["why"])
+            return ai
         except Exception as e:
             print(f"⚠️ Erreur Groq : {e}")
             return None
     return None
+
+
+EN_WORDS = {"the", "and", "makes", "it", "is", "of", "a", "an", "to", "with", "this",
+            "that", "instantly", "viral", "idea", "people", "will", "for", "its", "it's"}
+
+
+def looks_english(text):
+    words = re.findall(r"[a-z']+", text.lower())
+    return bool(words) and sum(w in EN_WORDS for w in words) / len(words) > 0.2
+
+
+def to_french(text):
+    """Traduit en français la phrase « pourquoi ça marche » si Groq l'a écrite en anglais."""
+    try:
+        res = requests.post(
+            GROQ_API_URL,
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+            json={"model": GROQ_MODEL, "temperature": 0.2, "messages": [
+                {"role": "system", "content": "Traduis en français naturel. Réponds uniquement avec la traduction."},
+                {"role": "user", "content": text}]},
+            timeout=30)
+        if res.status_code == 200:
+            fr = res.json()["choices"][0]["message"]["content"].strip()
+            if fr:
+                return fr[:300]
+    except Exception as e:
+        print(f"⚠️ Traduction : {e}")
+    return text
 
 
 def validate_ai(result):
@@ -354,9 +385,14 @@ def is_similar(pair, name, ticker):
     symbol = base.get("symbol", "").upper()
     if symbol == ticker:
         return True
-    our_words = _tokens(name) | {ticker.lower()}
+    name_words = _tokens(name)
     their_words = _tokens(base.get("name", "")) | _tokens(symbol)
-    return bool(our_words & their_words)
+    if ticker.lower() in their_words:
+        return True
+    # Nom en plusieurs mots : il faut au moins 2 mots en commun.
+    # (sinon « Fiction Award » matche tous les « Fell For It Again Award »)
+    needed = 2 if len(name_words) >= 2 else 1
+    return len(name_words & their_words) >= needed
 
 
 def age_text(created_ms):
@@ -401,7 +437,12 @@ def check_dexscreener(name, ticker):
 
     lines = [f"{len(pairs)} token(s) au nom proche sur Solana : "
              f"{len(recent_24h)} créé(s) dans les dernières 24 h, {len(old)} ancien(s) sans lien avec la news."]
-    if any(vol(p) > 10000 for p in recent_7d):
+    def mcap(p):
+        return float(p.get("marketCap") or p.get("fdv") or 0)
+
+    # « Tendance » = du volume ET un market cap encore vivant.
+    # Un token à 13 k$ de volume mais 2 k$ de MC a déjà été pompé puis vendu : il est mort.
+    if any(vol(p) > 10000 and mcap(p) > 15000 for p in recent_7d):
         lines.append("🔥 Un token récent sur ce sujet est déjà tendance : probablement trop tard.")
     elif len(recent_24h) >= 3:
         lines.append("🏃 Les bots sont déjà dessus : probablement trop tard.")
@@ -456,15 +497,17 @@ def send_text(text, reply_markup=None):
 
 def generate_image(prompt):
     """Génère un logo avec Pollinations (gratuit, sans clé). Renvoie les octets de l'image ou None."""
-    url = ("https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt)
-           + "?width=512&height=512&nologo=true&seed=" + str(int(time.time()) % 100000))
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=90)
-        if res.status_code == 200 and res.headers.get("content-type", "").startswith("image"):
-            return res.content
-        print(f"⚠️ Génération d'image : {res.status_code}")
-    except Exception as e:
-        print(f"⚠️ Erreur génération d'image : {e}")
+    for attempt in range(3):  # le service gratuit échoue parfois : on réessaie
+        url = ("https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt)
+               + "?width=512&height=512&nologo=true&seed=" + str((int(time.time()) + attempt * 7919) % 100000))
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=120)
+            if res.status_code == 200 and res.headers.get("content-type", "").startswith("image"):
+                return res.content
+            print(f"⚠️ Génération d'image (essai {attempt + 1}/3) : {res.status_code} {res.text[:150]}")
+        except Exception as e:
+            print(f"⚠️ Erreur génération d'image (essai {attempt + 1}/3) : {e}")
+        time.sleep(10)
     return None
 
 
