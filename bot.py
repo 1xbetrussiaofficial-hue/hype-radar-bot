@@ -1,3 +1,4 @@
+import calendar
 import os
 import sys
 import re
@@ -38,6 +39,7 @@ GROQ_MODEL = "openai/gpt-oss-120b"
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "8"))  # alerte seulement si score >= 8/10
+MAX_NEWS_AGE = 3 * 3600  # on ignore les articles de plus de 3 h
 MAX_ALERTS = 3          # max d'alertes par passage
 MAX_ANALYSES = 20       # max d'appels Groq par passage (protège le quota gratuit)
 SEEN_FILE = "seen.json"
@@ -146,10 +148,36 @@ def get_rss(url, source, limit=10):
         feed = feedparser.parse(res.content)
         for entry in feed.entries[:limit]:
             if entry.get("title") and entry.get("link"):
+                ts = entry.get("published_parsed")
+                if ts and time.time() - calendar.timegm(ts) > MAX_NEWS_AGE:
+                    continue  # article trop vieux : on l'ignore
                 articles.append({"title": entry.title, "link": entry.link, "source": source})
     except Exception as e:
         print(f"⚠️ Erreur {source} : {e}")
     return articles
+
+
+def is_old_story(title):
+    """Vrai si le même sujet est déjà couvert par plusieurs articles vieux de plus de 3 jours."""
+    ws = sorted(words(title), key=len, reverse=True)[:6]
+    if len(ws) < 2:
+        return False
+    url = ("https://news.google.com/rss/search?q=" + requests.utils.quote(" ".join(ws) + " when:30d")
+           + "&hl=en-US&gl=US&ceid=US:en")
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=10)
+        if res.status_code != 200:
+            return False
+        old = 0
+        for e in feedparser.parse(res.content).entries[:40]:
+            ts = e.get("published_parsed")
+            if ts and time.time() - calendar.timegm(ts) > 3 * 86400 and same_story(e.get("title", ""), [title]):
+                old += 1
+        print(f"🕰️ {old} article(s) anciens sur le même sujet.")
+        return old >= 2
+    except Exception as e:
+        print(f"⚠️ Vérif ancienneté : {e}")
+        return False
 
 
 def get_news():
@@ -726,6 +754,9 @@ def main():
         if ai is None:
             continue
         state["seen"][article["key"]] = time.time()
+        if "ticker" in ai and is_old_story(article["title"]):
+            print("⏳ Vieux sujet déjà couvert depuis plusieurs jours : ignoré.")
+            continue
         if "ticker" in ai:
             send_alert(article, ai, state)
             state["alerts"].append([article["title"], time.time()])
