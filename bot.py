@@ -205,6 +205,12 @@ MEDIA_FEEDS = [
 ]
 
 
+# Titres sans potentiel de mème : on ne dépense pas l'IA dessus
+JUNK_WORDS = ["wall street", "nasdaq", "dow jones", "s&p 500", "stocks to", "oil prices", "newsletter",
+              "earnings", "quarterly", "mortgage rates", "weather", "forecast", "horoscope", "recipe",
+              "obituary", "price prediction", "price analysis", "technical analysis", "etf flows"]
+
+
 def get_news():
     articles = get_cryptocv_news()
     for q in GOOGLE_NEWS_QUERIES:
@@ -768,7 +774,16 @@ def main():
 
     # Les tweets passent en premier : c'est là que le buzz commence
     articles = [a for a in get_tweets(state) + get_news() if a["key"] not in state["seen"]]
-    print(f"🔎 {len(articles)} nouvelle(s) news à analyser.")
+    # Évite de payer l'IA pour rien : doublons entre médias et sujets sans intérêt
+    unique, titles = [], []
+    for a in articles:
+        t = a["title"].lower()
+        if any(j in t for j in JUNK_WORDS) or same_story(a["title"], titles):
+            continue
+        titles.append(a["title"])
+        unique.append(a)
+    print(f"🔎 {len(articles)} news trouvée(s), {len(unique)} à analyser après tri des doublons.")
+    articles = unique
 
     alerts = 0
     for article in articles[:MAX_ANALYSES]:
@@ -779,6 +794,7 @@ def main():
             state["seen"][article["key"]] = time.time()
             print("🔁 Même histoire qu'une alerte déjà envoyée, ignorée.")
             continue
+        time.sleep(2)  # ménage le quota gratuit de Groq
         ai = analyze_news(article["title"])
         if ai is None:
             continue
