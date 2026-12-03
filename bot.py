@@ -180,12 +180,41 @@ def is_old_story(title):
         return False
 
 
+# Flux RSS gratuits de médias américains (si un flux ne répond pas, il est simplement ignoré)
+MEDIA_FEEDS = [
+    ("http://rss.cnn.com/rss/cnn_topstories.rss", "CNN"),
+    ("https://moxie.foxnews.com/google-publisher/latest.xml", "Fox News"),
+    ("https://feeds.nbcnews.com/nbcnews/public/news", "NBC News"),
+    ("https://feeds.npr.org/1001/rss.xml", "NPR"),
+    ("https://nypost.com/feed/", "NY Post"),
+    ("https://pagesix.com/feed/", "Page Six"),
+    ("https://www.tmz.com/rss.xml", "TMZ"),
+    ("https://rss.politico.com/politics-news.xml", "Politico"),
+    ("https://api.axios.com/feed/", "Axios"),
+    ("https://www.theverge.com/rss/index.xml", "The Verge"),
+    ("https://techcrunch.com/feed/", "TechCrunch"),
+    ("https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml", "BBC US"),
+    ("https://www.coindesk.com/arc/outboundfeeds/rss/", "CoinDesk"),
+    ("https://decrypt.co/feed", "Decrypt"),
+    ("https://cointelegraph.com/rss", "Cointelegraph"),
+    ("https://www.whitehouse.gov/news/feed/", "Maison-Blanche"),
+    ("https://www.sec.gov/news/pressreleases.rss", "SEC"),
+    ("https://variety.com/feed/", "Variety"),
+    ("https://feeds.businessinsider.com/custom/all", "Business Insider"),
+    ("https://mashable.com/feeds/rss/all", "Mashable"),
+]
+
+
 def get_news():
     articles = get_cryptocv_news()
     for q in GOOGLE_NEWS_QUERIES:
         url = ("https://news.google.com/rss/search?q="
                + requests.utils.quote(f"{q} when:1h") + "&hl=en-US&gl=US&ceid=US:en")
         articles += get_rss(url, "Google News", limit=5)
+    for url, source in MEDIA_FEEDS:
+        got = get_rss(url, source, limit=8)
+        print(f"📰 {source} : {len(got)} article(s) récent(s)")
+        articles += got
     for url, source in EXTRA_FEEDS:
         for a in get_rss(url, source, limit=5):
             # les posts Truth Social n'ont souvent pas de vrai titre : on garde le texte
