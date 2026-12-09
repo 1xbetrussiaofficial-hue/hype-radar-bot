@@ -42,7 +42,7 @@ TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "8"))  # alerte seulement si score >= 8/10
 MAX_NEWS_AGE = 3 * 3600  # on ignore les articles de plus de 3 h
 MAX_ALERTS = 3          # max d'alertes par passage
-MAX_ANALYSES = 20       # max d'appels Groq par passage (protège le quota gratuit)
+MAX_ANALYSES = 6        # max d'appels Groq par passage (protège le quota gratuit)
 SEEN_FILE = "seen.json"
 SEEN_TTL = 3 * 24 * 3600  # on oublie les news après 3 jours
 PENDING_TTL = 24 * 3600   # un bouton "Lancer" reste valable 24 h
@@ -199,7 +199,6 @@ MEDIA_FEEDS = [
     ("https://www.theverge.com/rss/index.xml", "The Verge"),
     ("https://techcrunch.com/feed/", "TechCrunch"),
     ("https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml", "BBC US"),
-    ("https://www.coindesk.com/arc/outboundfeeds/rss/", "CoinDesk"),
     ("https://decrypt.co/feed", "Decrypt"),
     ("https://cointelegraph.com/rss", "Cointelegraph"),
     ("https://www.whitehouse.gov/news/feed/", "Maison-Blanche"),
@@ -217,7 +216,7 @@ JUNK_WORDS = ["wall street", "nasdaq", "dow jones", "s&p 500", "stocks to", "oil
 
 
 def get_news():
-    articles = get_cryptocv_news()
+    articles = []
     for q in (GOOGLE_NEWS_QUERIES if USE_GOOGLE_NEWS else []):
         url = ("https://news.google.com/rss/search?q="
                + requests.utils.quote(f"{q} when:1h") + "&hl=en-US&gl=US&ceid=US:en")
@@ -351,6 +350,42 @@ Réponds UNIQUEMENT en JSON :
 {"score": 0, "why": "", "name": "", "ticker": "", "description": "", "image_prompt": ""}"""
 
 
+RATE = {"limited": False}
+TRIAGE_BATCH = 40
+TRIAGE_MIN = 7
+
+
+def triage_titles(titles):
+    """UN seul appel Groq note tous les titres (0-10). Renvoie une liste de scores, ou None si échec."""
+    listing = "\n".join(f"{i}. {t[:140]}" for i, t in enumerate(titles))
+    prompt = ("Tu choisis des news pour créer des memecoins. Note chaque titre de 0 à 10 : "
+              "10 = moment absurde, drôle et viral aujourd'hui (tweet bizarre d'une célébrité, scandale ridicule, "
+              "annonce folle) ; 0 = politique ennuyeuse, économie, sport, météo, shopping, santé, guerre, drames avec victimes. "
+              "Sois très sévère : la plupart des titres doivent avoir moins de 4. "
+              'Réponds uniquement en JSON : {"scores": [un entier par titre, dans l\'ordre]}.\n\n' + listing)
+    try:
+        res = requests.post(GROQ_API_URL,
+                            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+                            json={"model": GROQ_MODEL, "temperature": 0.2,
+                                  "response_format": {"type": "json_object"},
+                                  "messages": [{"role": "user", "content": prompt}]}, timeout=40)
+        if res.status_code == 429:
+            RATE["limited"] = True
+            print("⏳ Quota Groq atteint pendant le tri.")
+            return None
+        if res.status_code != 200:
+            print(f"⚠️ Tri Groq : {res.status_code} {res.text[:150]}")
+            return None
+        scores = json.loads(res.json()["choices"][0]["message"]["content"]).get("scores", [])
+        if len(scores) != len(titles):
+            print("⚠️ Tri Groq : nombre de notes incorrect.")
+            return None
+        return [int(x) for x in scores]
+    except Exception as e:
+        print(f"⚠️ Tri Groq : {e}")
+        return None
+
+
 def analyze_news(title):
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     payload = {
@@ -366,9 +401,9 @@ def analyze_news(title):
         try:
             res = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=30)
             if res.status_code == 429:
-                print("⏳ Limite Groq, pause 20 s...")
-                time.sleep(20)
-                continue
+                print("⏳ Quota Groq atteint : on arrête les analyses pour ce passage.")
+                RATE["limited"] = True
+                return None
             if res.status_code != 200:
                 print(f"⚠️ Groq a répondu {res.status_code} : {res.text[:200]}")
                 return None
@@ -897,11 +932,24 @@ def main():
         titles.append(a["title"])
         unique.append(a)
     print(f"🔎 {len(articles)} news trouvée(s), {len(unique)} à analyser après tri des doublons.")
-    articles = unique
+    batch = unique[:TRIAGE_BATCH]
+    scores = triage_titles([a["title"] for a in batch])
+    if scores is None:
+        articles = []          # pas de tri possible : on réessaiera au prochain passage
+    else:
+        articles = []
+        for a, sc in zip(batch, scores):
+            if sc >= TRIAGE_MIN:
+                articles.append(a)
+            else:
+                state["seen"][a["key"]] = time.time()   # écarté : inutile de le revoir
+        print(f"🧮 Tri rapide : {len(articles)} titre(s) retenu(s) sur {len(batch)}.")
 
     alerts = 0
     for article in articles[:MAX_ANALYSES]:
         if alerts >= MAX_ALERTS:
+            break
+        if RATE["limited"]:
             break
         print(f"🧐 {article['title']}")
         if same_story(article["title"], [t for t, _ in state["alerts"]]):
