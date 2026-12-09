@@ -1,3 +1,4 @@
+import asyncio
 import calendar
 import os
 import sys
@@ -48,6 +49,8 @@ PENDING_TTL = 24 * 3600   # un bouton "Lancer" reste valable 24 h
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (HypeRadarBot; +https://github.com)"}
 
+# Google News republie des articles de petits sites avec 1 à 2 jours de retard : désactivé.
+USE_GOOGLE_NEWS = False
 GOOGLE_NEWS_QUERIES = [
     "Elon Musk",
     "Elon Musk tweet",
@@ -82,6 +85,7 @@ def load_state():
         "pending": {k: v for k, v in data.pop("_pending", {}).items() if now - v.get("ts", 0) < PENDING_TTL},
         "offset": data.pop("_tg_offset", 0),
         "x": data.pop("_x", {}) or {},
+        "scan": data.pop("_scan", {}) or {},
         "seen": {k: v for k, v in data.items() if isinstance(v, (int, float)) and now - v < SEEN_TTL},
     }
     return state
@@ -93,6 +97,7 @@ def save_state(state):
     data["_pending"] = state["pending"]
     data["_tg_offset"] = state["offset"]
     data["_x"] = state["x"]
+    data["_scan"] = state["scan"]
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f)
 
@@ -158,7 +163,7 @@ def get_rss(url, source, limit=10):
 
 
 def is_old_story(title):
-    """Vrai si le même sujet est déjà couvert par plusieurs articles vieux de plus de 3 jours."""
+    """Vrai si le même sujet est déjà couvert par plusieurs articles vieux de plus de 12 h."""
     ws = sorted(words(title), key=len, reverse=True)[:6]
     if len(ws) < 2:
         return False
@@ -171,7 +176,7 @@ def is_old_story(title):
         old = 0
         for e in feedparser.parse(res.content).entries[:40]:
             ts = e.get("published_parsed")
-            if ts and time.time() - calendar.timegm(ts) > 3 * 86400 and same_story(e.get("title", ""), [title]):
+            if ts and time.time() - calendar.timegm(ts) > 12 * 3600 and same_story(e.get("title", ""), [title]):
                 old += 1
         print(f"🕰️ {old} article(s) anciens sur le même sujet.")
         return old >= 2
@@ -213,7 +218,7 @@ JUNK_WORDS = ["wall street", "nasdaq", "dow jones", "s&p 500", "stocks to", "oil
 
 def get_news():
     articles = get_cryptocv_news()
-    for q in GOOGLE_NEWS_QUERIES:
+    for q in (GOOGLE_NEWS_QUERIES if USE_GOOGLE_NEWS else []):
         url = ("https://news.google.com/rss/search?q="
                + requests.utils.quote(f"{q} when:1h") + "&hl=en-US&gl=US&ceid=US:en")
         articles += get_rss(url, "Google News", limit=5)
@@ -761,6 +766,115 @@ def launch_token(p):
 
 
 # ---------- Programme principal ----------
+# ---------- Scanner de tokens Pump.fun (sujets chauds) ----------
+LISTEN_SECONDS = 100       # durée d'écoute des nouveaux tokens à chaque passage
+SCAN_WINDOW = 60 * 60      # on compte les tokens créés sur la dernière heure
+MIN_TOKENS = 6             # un sujet est « chaud » à partir de ce nombre de tokens
+REALERT_AFTER = 3 * 3600   # on ne reparle pas du même sujet avant 3 h
+MAX_SCAN_ALERTS = 2
+
+IGNORE = {"the", "and", "for", "coin", "token", "inu", "sol", "solana", "pump", "fun", "meme", "memecoin",
+          "ai", "of", "to", "in", "on", "is", "my", "new", "test", "official", "cat", "dog", "pepe", "doge",
+          "trump", "elon", "musk", "bonk", "wif", "moon", "king", "baby", "super", "mega", "big", "its", "tribute", "memorial", "rip", "gold", "wrapped", "fart", "cash", "capital"}
+
+
+def keywords(name, symbol):
+    text = f"{name} {symbol}".lower()
+    return {w for w in re.findall(r"[a-z0-9]+", text) if len(w) >= 3 and w not in IGNORE and not w.isdigit()}
+
+
+async def listen(seconds):
+    """Écoute les créations de tokens sur Pump.fun (flux public et gratuit de PumpPortal)."""
+    import websockets
+    found = []
+    try:
+        async with websockets.connect("wss://pumpportal.fun/api/data", open_timeout=15) as ws:
+            await ws.send(json.dumps({"method": "subscribeNewToken"}))
+            end = time.time() + seconds
+            while time.time() < end:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=max(1, end - time.time()))
+                except asyncio.TimeoutError:
+                    break
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                if d.get("mint") and d.get("name"):
+                    found.append({"t": time.time(), "name": str(d["name"])[:40],
+                                  "symbol": str(d.get("symbol", ""))[:12], "mint": d["mint"]})
+    except Exception as e:
+        print(f"⚠️ Écoute PumpPortal : {e}")
+    return found
+
+
+def dex_info(mints):
+    """Volume et market cap des tokens via DexScreener (gratuit)."""
+    info = {}
+    for i in range(0, len(mints), 30):
+        try:
+            res = requests.get("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(mints[i:i + 30]), timeout=15)
+            if res.status_code == 200:
+                for p in res.json():
+                    m = p.get("baseToken", {}).get("address")
+                    vol = float((p.get("volume") or {}).get("h24") or 0)
+                    if m and (m not in info or vol > info[m]["vol"]):
+                        info[m] = {"vol": vol, "mc": float(p.get("marketCap") or p.get("fdv") or 0)}
+        except Exception as e:
+            print(f"⚠️ DexScreener : {e}")
+    return info
+
+
+def find_hot(st, now):
+    groups = {}
+    for tk in st["tokens"]:
+        for w in keywords(tk["name"], tk["symbol"]):
+            groups.setdefault(w, []).append(tk)
+    hot = [(w, ts) for w, ts in groups.items()
+           if len(ts) >= MIN_TOKENS and now - st["alerted"].get(w, 0) > REALERT_AFTER]
+    return sorted(hot, key=lambda x: -len(x[1]))
+
+def run_scanner(state):
+    st = state["scan"]
+    st.setdefault("tokens", [])
+    st.setdefault("alerted", {})
+    now = time.time()
+    try:
+        new = asyncio.run(listen(LISTEN_SECONDS))
+    except Exception as e:
+        print(f"⚠️ Scanner : {e}")
+        new = []
+    seen = {t["mint"] for t in st["tokens"]}
+    st["tokens"] = [t for t in st["tokens"] if now - t["t"] < SCAN_WINDOW] + [t for t in new if t["mint"] not in seen]
+    st["tokens"] = st["tokens"][-2500:]  # garde le fichier léger
+    print(f"👂 {len(new)} nouveau(x) token(s) entendu(s), {len(st['tokens'])} dans la dernière heure.")
+    sent = 0
+    for word, tokens in find_hot(st, now):
+        if sent >= MAX_SCAN_ALERTS:
+            break
+        info = dex_info([t["mint"] for t in tokens][:30])
+        ranked = sorted(tokens, key=lambda t: -info.get(t["mint"], {}).get("vol", 0))[:3]
+        first = min(t["t"] for t in tokens)
+        lines = [f"🔥 <b>SUJET CHAUD : « {html.escape(word)} »</b>",
+                 f"{len(tokens)} tokens lancés en {int((now - first) / 60)} min.", "",
+                 "<b>Les 3 plus actifs :</b>"]
+        for i, t in enumerate(ranked, 1):
+            d = info.get(t["mint"], {})
+            lines.append(f"{i}. <b>{html.escape(t['name'])}</b> (${html.escape(t['symbol'])}) | "
+                         f"Vol 24h ${d.get('vol', 0):,.0f} | MC ${d.get('mc', 0):,.0f}\n"
+                         f"<code>{t['mint']}</code>\n"
+                         f"<a href=\"https://pump.fun/coin/{t['mint']}\">Pump.fun</a> · "
+                         f"<a href=\"https://dexscreener.com/solana/{t['mint']}\">DexScreener</a>")
+        lines += ["", "👉 Cherche le mot sur X (onglet Récent) : si des gens en parlent vraiment, "
+                  "envoie-moi cette alerte et je te prépare nom, ticker et description.",
+                  "⚠️ Si le meilleur token a déjà plus de 100 k$ de MC, tu arrives probablement trop tard."]
+        send_text("\n".join(lines))
+        st["alerted"][word] = now
+        sent += 1
+    st["alerted"] = {w: t for w, t in st["alerted"].items() if now - t < 24 * 3600}
+    print(f"🔥 {sent} alerte(s) de sujet chaud.")
+
+
 def main():
     if not (TELEGRAM_TOKEN and CHAT_ID and GROQ_API_KEY):
         print("❌ Secrets manquants (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GROQ_API_KEY).")
@@ -800,7 +914,7 @@ def main():
             continue
         state["seen"][article["key"]] = time.time()
         if "ticker" in ai and is_old_story(article["title"]):
-            print("⏳ Vieux sujet déjà couvert depuis plusieurs jours : ignoré.")
+            print("⏳ Sujet déjà couvert depuis plus de 12 h : ignoré.")
             continue
         if "ticker" in ai:
             send_alert(article, ai, state)
@@ -809,6 +923,7 @@ def main():
         else:
             print(f"❌ Ignorée (score {ai['score']}/10).")
 
+    run_scanner(state)
     save_state(state)
     print(f"Fin : {alerts} alerte(s) envoyée(s).")
 
