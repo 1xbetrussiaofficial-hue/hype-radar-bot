@@ -27,6 +27,12 @@ MIN_VOLUME = 300_000          # volume 24 h minimum ($). Monte à 500_000 pour �
 MIN_MCAP = 30_000             # capitalisation minimum ($) : évite les tokens morts
 MAX_MCAP = 3_000_000          # capitalisation maximum ($) : « modérée », pas déjà énorme
 LISTEN_SECONDS = 230          # écoute des nouveaux tokens à chaque passage (~4 min)
+EARLY_VOL1 = 60_000           # signal précoce : volume de la dernière heure ($)
+EARLY_MAX_AGE_H = 6           # le signal précoce ne vaut que pour les tokens très jeunes
+EARLY_MIN_TXNS = 400          # et seulement s'il y a beaucoup de transactions
+EARLY_MIN_RATIO = 1.15        # achats / ventes minimum (plus d'acheteurs que de vendeurs)
+EARLY_MAX_MCAP = 1_500_000
+DEDUP_HOURS = 3               # un seul token par sujet toutes les 3 h (évite 5 alertes sur le même mème)
 MAX_ALERTS = 2                # alertes max par passage
 ALERT_TTL = 24 * 3600         # on ne reparle pas du même token avant 24 h
 TRACK_TTL = MAX_AGE_HOURS * 3600
@@ -47,12 +53,14 @@ def load_state():
                     if isinstance(v, list) and now - v[0] < TRACK_TTL},
         # tokens déjà signalés : {mint: heure}
         "alerted": {m: t for m, t in (data.get("_alerted") or {}).items() if now - t < ALERT_TTL},
+        # noms déjà signalés : [[heure, nom], ...]
+        "names": [n for n in (data.get("_names") or []) if now - n[0] < DEDUP_HOURS * 3600],
     }
 
 
 def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"_tracked": state["tracked"], "_alerted": state["alerted"]}, f)
+        json.dump({"_tracked": state["tracked"], "_alerted": state["alerted"], "_names": state["names"]}, f)
 
 
 # ---------- Source 1 : écoute des nouveaux tokens Pump.fun (PumpPortal, gratuit) ----------
@@ -94,8 +102,12 @@ def dex_stats(mints):
                 base = p.get("baseToken", {})
                 m = base.get("address")
                 vol = float((p.get("volume") or {}).get("h24") or 0)
+                tx1 = (p.get("txns") or {}).get("h1") or {}
                 if m and (m not in out or vol > out[m]["vol"]):
                     out[m] = {"vol": vol, "mc": float(p.get("marketCap") or p.get("fdv") or 0),
+                              "vol1": float((p.get("volume") or {}).get("h1") or 0),
+                              "buys1": int(tx1.get("buys") or 0), "sells1": int(tx1.get("sells") or 0),
+                              "chg1": float((p.get("priceChange") or {}).get("h1") or 0),
                               "name": base.get("name", ""), "symbol": base.get("symbol", ""),
                               "created_ms": p.get("pairCreatedAt") or 0}
         except Exception as e:
@@ -202,12 +214,28 @@ def send_text(text):
         print(f"⚠️ Erreur Telegram : {e}")
 
 
-def build_message(mint, st, age_h, ai, similar):
+def classify(s, age_h):
+    """Renvoie le type de signal : explosion, momentum précoce, ou None."""
+    if age_h > MAX_AGE_HOURS or not (MIN_MCAP <= s["mc"] <= MAX_MCAP):
+        return None
+    if s["vol"] >= MIN_VOLUME:
+        return "🔥 Explosion"
+    txns = s["buys1"] + s["sells1"]
+    ratio = s["buys1"] / max(s["sells1"], 1)
+    if (age_h <= EARLY_MAX_AGE_H and s["vol1"] >= EARLY_VOL1 and txns >= EARLY_MIN_TXNS
+            and ratio >= EARLY_MIN_RATIO and s["mc"] <= EARLY_MAX_MCAP):
+        return "⚡ Momentum précoce (token encore jeune, achats en hausse)"
+    return None
+
+
+def build_message(mint, st, age_h, ai, similar, signal=""):
     e = html.escape
     lines = [
         "🚀 <b>TENDANCE DÉTECTÉE (Copycat Opportunity)</b> 🚀",
         f"<b>Token Original :</b> {e(st['name'])} (${e(st['symbol'])}) | Créé il y a {age_h:.1f} heures",
         f"<b>Stats actuelles :</b> Vol 24h : ${st['vol']:,.0f} | MC : ${st['mc']:,.0f}",
+        f"<b>Dernière heure :</b> Vol ${st['vol1']:,.0f} | Achats/Ventes : {st['buys1']}/{st['sells1']} | Prix {st['chg1']:+.0f}%",
+        f"<b>Signal :</b> {signal}",
         f"<b>Concept :</b> {e(ai['concept'])}",
         "",
         "💡 <b>Idées de Copycat :</b>",
@@ -247,6 +275,10 @@ def main():
     stats = dex_stats(list(state["tracked"].keys()))
     print(f"📊 Stats obtenues pour {len(stats)} token(s).")
 
+    top = sorted(((v["vol"], v["mc"], v["name"]) for v in stats.values()), reverse=True)[:3]
+    for vol, mc, nm in top:
+        print(f"   📈 Plus gros volume vu : {nm} | vol ${vol:,.0f} | MC ${mc:,.0f}")
+
     # 3) On abandonne les tokens sans avenir (plus de 3 h et volume faible) pour garder la liste légère
     for mint in list(state["tracked"]):
         created = state["tracked"][mint][0]
@@ -254,30 +286,43 @@ def main():
         if now - created > 3 * 3600 and (not s or s["vol"] < 20_000):
             del state["tracked"][mint]
 
-    # 4) Filtre : volume élevé + capitalisation modérée + moins de 12 h
+    # 4) Filtre : explosion (volume 24 h) ou momentum précoce (volume de la dernière heure)
+    recent_words = set()
+    for _, n in state["names"]:
+        recent_words |= words(n)
     candidates = []
     for mint, (created, name, symbol) in state["tracked"].items():
         s = stats.get(mint)
         if not s or mint in state["alerted"]:
             continue
         age_h = (now - created) / 3600
-        if age_h > MAX_AGE_HOURS or s["vol"] < MIN_VOLUME or not (MIN_MCAP <= s["mc"] <= MAX_MCAP):
+        signal = classify(s, age_h)
+        if not signal:
             continue
-        candidates.append((s["vol"], mint, age_h, {**s, "name": s["name"] or name, "symbol": s["symbol"] or symbol}))
-    candidates.sort(reverse=True)
+        s = {**s, "name": s["name"] or name, "symbol": s["symbol"] or symbol}
+        if words(s["name"]) & recent_words:
+            print(f"♻️ {s['name']} : sujet déjà signalé récemment, ignoré.")
+            continue
+        rank = (1 if signal.startswith("🔥") else 0, s["vol1"])
+        candidates.append((rank, mint, age_h, s, signal))
+    candidates.sort(key=lambda c: c[0], reverse=True)
     print(f"🔎 {len(candidates)} token(s) tendance trouvé(s).")
 
     # 5) Alertes
     sent = 0
-    for vol, mint, age_h, st in candidates:
+    for rank, mint, age_h, st, signal in candidates:
         if sent >= MAX_ALERTS:
             break
-        print(f"🔥 {st['name']} (${st['symbol']}) vol ${vol:,.0f}")
+        if words(st["name"]) & recent_words:
+            continue   # un autre token du même sujet vient d'être envoyé dans ce passage
+        print(f"{signal[:2]} {st['name']} (${st['symbol']}) vol24 ${st['vol']:,.0f} vol1h ${st['vol1']:,.0f}")
         ai = ask_ai(st["name"], st["symbol"], get_description(mint))
         if ai is None:
             continue   # on réessaiera au prochain passage
-        send_text(build_message(mint, st, age_h, ai, count_similar(st["name"], st["symbol"], mint)))
+        send_text(build_message(mint, st, age_h, ai, count_similar(st["name"], st["symbol"], mint), signal))
         state["alerted"][mint] = now
+        state["names"].append([now, st["name"]])
+        recent_words |= words(st["name"])
         sent += 1
 
     save_state(state)
