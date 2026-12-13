@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
@@ -36,6 +36,7 @@ jobs:
           BOT_WALLET_KEY: ${{ secrets.BOT_WALLET_KEY }}
           RPC_URL: ${{ secrets.RPC_URL }}
           X_URL: ${{ secrets.X_URL }}
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
         run: python bot.py
 
       - name: Save seen.json
