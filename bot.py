@@ -27,6 +27,7 @@ MIN_VOLUME = 300_000          # volume 24 h minimum ($). Monte à 500_000 pour �
 MIN_MCAP = 30_000             # capitalisation minimum ($) : évite les tokens morts
 MAX_MCAP = 3_000_000          # capitalisation maximum ($) : « modérée », pas déjà énorme
 LISTEN_SECONDS = 230          # écoute des nouveaux tokens à chaque passage (~4 min)
+HEARTBEAT_HOURS = 6           # message de bilan toutes les 6 h
 EARLY_VOL1 = 60_000           # signal précoce : volume de la dernière heure ($)
 EARLY_MAX_AGE_H = 6           # le signal précoce ne vaut que pour les tokens très jeunes
 EARLY_MIN_TXNS = 400          # et seulement s'il y a beaucoup de transactions
@@ -55,12 +56,13 @@ def load_state():
         "alerted": {m: t for m, t in (data.get("_alerted") or {}).items() if now - t < ALERT_TTL},
         # noms déjà signalés : [[heure, nom], ...]
         "names": [n for n in (data.get("_names") or []) if now - n[0] < DEDUP_HOURS * 3600],
+        "hb": data.get("_hb") or {"last": 0, "heard": 0, "runs": 0, "best": [0, 0, ""], "best1": [0, 0, ""]},
     }
 
 
 def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"_tracked": state["tracked"], "_alerted": state["alerted"], "_names": state["names"]}, f)
+        json.dump({"_tracked": state["tracked"], "_alerted": state["alerted"], "_names": state["names"], "_hb": state["hb"]}, f)
 
 
 # ---------- Source 1 : écoute des nouveaux tokens Pump.fun (PumpPortal, gratuit) ----------
@@ -278,6 +280,26 @@ def main():
     top = sorted(((v["vol"], v["mc"], v["name"]) for v in stats.values()), reverse=True)[:3]
     for vol, mc, nm in top:
         print(f"   📈 Plus gros volume vu : {nm} | vol ${vol:,.0f} | MC ${mc:,.0f}")
+
+    # Bilan de vie : toutes les 6 h, un message dit ce que le bot a vu, même sans alerte
+    hb = state["hb"]
+    hb["runs"] += 1
+    hb["heard"] += len(heard)
+    for v in stats.values():
+        if v["vol"] > hb["best"][0]:
+            hb["best"] = [v["vol"], v["mc"], v["name"]]
+        if v["vol1"] > hb["best1"][0]:
+            hb["best1"] = [v["vol1"], v["mc"], v["name"]]
+    if now - hb["last"] > HEARTBEAT_HOURS * 3600:
+        if hb["last"]:
+            send_text(
+                f"📡 <b>Bilan du bot (dernières {HEARTBEAT_HOURS} h)</b>\n"
+                f"• {hb['runs']} passages, {hb['heard']} nouveaux tokens entendus.\n"
+                f"• Plus gros volume 24 h vu : {html.escape(hb['best'][2])} | ${hb['best'][0]:,.0f} (MC ${hb['best'][1]:,.0f})\n"
+                f"• Plus gros volume sur 1 h vu : {html.escape(hb['best1'][2])} | ${hb['best1'][0]:,.0f}\n"
+                f"• Seuils actuels : volume 24 h ≥ ${MIN_VOLUME:,.0f}, ou volume 1 h ≥ ${EARLY_VOL1:,.0f}.\n"
+                "Si ces chiffres restent loin des seuils, aucune alerte ne sortira : on les baisse.")
+        state["hb"] = {"last": now, "heard": 0, "runs": 0, "best": [0, 0, ""], "best1": [0, 0, ""]}
 
     # 3) On abandonne les tokens sans avenir (plus de 3 h et volume faible) pour garder la liste légère
     for mint in list(state["tracked"]):
