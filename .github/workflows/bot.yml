@@ -2,7 +2,7 @@ name: HypeRadarBot
 
 on:
   schedule:
-    - cron: '*/5 * * * *'   # toutes les 5 minutes
+    - cron: '3-59/10 * * * *'   # toutes les 10 minutes (décalé : GitHub saute moins les créneaux hors heures rondes)
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
 
