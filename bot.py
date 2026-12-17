@@ -23,14 +23,15 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HypeRadar/2.0)"}
 
 # --- Réglages de la stratégie (modifie ces chiffres) ---
 MAX_AGE_HOURS = 12            # token créé il y a moins de 12 h
-MIN_VOLUME = 300_000          # volume 24 h minimum ($). Monte à 500_000 pour être plus sélectif.
-MIN_MCAP = 30_000             # capitalisation minimum ($) : évite les tokens morts
+MIN_VOLUME = 100_000          # volume 24 h minimum ($). Monte pour être plus sélectif.
+MIN_MCAP = 20_000             # capitalisation minimum ($) : évite les tokens morts
 MAX_MCAP = 3_000_000          # capitalisation maximum ($) : « modérée », pas déjà énorme
-LISTEN_SECONDS = 230          # écoute des nouveaux tokens à chaque passage (~4 min)
+LISTEN_SECONDS = 90           # écoute entre deux analyses
+RUN_SECONDS = 9 * 60          # durée d'un passage complet (GitHub lance le bot moins souvent que prévu)
 HEARTBEAT_HOURS = 6           # message de bilan toutes les 6 h
-EARLY_VOL1 = 60_000           # signal précoce : volume de la dernière heure ($)
+EARLY_VOL1 = 25_000           # signal précoce : volume de la dernière heure ($)
 EARLY_MAX_AGE_H = 6           # le signal précoce ne vaut que pour les tokens très jeunes
-EARLY_MIN_TXNS = 400          # et seulement s'il y a beaucoup de transactions
+EARLY_MIN_TXNS = 250          # et seulement s'il y a beaucoup de transactions
 EARLY_MIN_RATIO = 1.15        # achats / ventes minimum (plus d'acheteurs que de vendeurs)
 EARLY_MAX_MCAP = 1_500_000
 DEDUP_HOURS = 3               # un seul token par sujet toutes les 3 h (évite 5 alertes sur le même mème)
@@ -67,32 +68,56 @@ def save_state(state):
 
 # ---------- Source 1 : écoute des nouveaux tokens Pump.fun (PumpPortal, gratuit) ----------
 async def listen(seconds):
+    """Écoute les créations de tokens. Si la connexion tombe, on se reconnecte jusqu'à la fin du temps."""
     import websockets
     found = []
-    try:
-        async with websockets.connect("wss://pumpportal.fun/api/data", open_timeout=15) as ws:
-            await ws.send(json.dumps({"method": "subscribeNewToken"}))
-            end = time.time() + seconds
-            while time.time() < end:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=max(1, end - time.time()))
-                except asyncio.TimeoutError:
-                    break
-                try:
-                    d = json.loads(raw)
-                except ValueError:
-                    continue
-                if d.get("mint") and d.get("name"):
-                    found.append((d["mint"], str(d["name"])[:40], str(d.get("symbol", ""))[:12]))
-    except Exception as e:
-        print(f"⚠️ Écoute PumpPortal : {e}")
+    end = time.time() + seconds
+    drops = 0
+    while time.time() < end - 3:
+        try:
+            async with websockets.connect("wss://pumpportal.fun/api/data", open_timeout=15,
+                                          ping_interval=15, ping_timeout=15) as ws:
+                await ws.send(json.dumps({"method": "subscribeNewToken"}))
+                while time.time() < end:
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=max(1, end - time.time()))
+                    except asyncio.TimeoutError:
+                        break
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if d.get("mint") and d.get("name"):
+                        found.append((d["mint"], str(d["name"])[:40], str(d.get("symbol", ""))[:12]))
+        except Exception as e:
+            drops += 1
+            print(f"⚠️ Connexion PumpPortal coupée ({e}), reconnexion...")
+            await asyncio.sleep(2)
+    if drops:
+        print(f"ℹ️ {drops} reconnexion(s) pendant l'écoute.")
     return found
+
+
+def discover_extra():
+    """2e source : tokens Solana que DexScreener met en avant (profils et boosts). Indépendant de l'écoute."""
+    mints = set()
+    for path in ("token-profiles/latest/v1", "token-boosts/latest/v1", "token-boosts/top/v1"):
+        try:
+            res = requests.get(f"https://api.dexscreener.com/{path}", headers=HEADERS, timeout=15)
+            if res.status_code == 200:
+                for it in res.json() or []:
+                    if it.get("chainId") == "solana" and it.get("tokenAddress"):
+                        mints.add(it["tokenAddress"])
+        except Exception as e:
+            print(f"⚠️ DexScreener {path} : {e}")
+    return mints
 
 
 # ---------- Source 2 : stats réelles via DexScreener (gratuit) ----------
 def dex_stats(mints):
     """Renvoie {mint: {vol, mc, name, symbol, created_ms}} pour les adresses données."""
     out = {}
+    asked = set(mints)
     for i in range(0, len(mints), 30):
         try:
             res = requests.get("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(mints[i:i + 30]),
@@ -103,6 +128,8 @@ def dex_stats(mints):
             for p in res.json() or []:
                 base = p.get("baseToken", {})
                 m = base.get("address")
+                if m not in asked:      # pair où notre token est « quote » : on ignore
+                    continue
                 vol = float((p.get("volume") or {}).get("h24") or 0)
                 tx1 = (p.get("txns") or {}).get("h1") or {}
                 if m and (m not in out or vol > out[m]["vol"]):
@@ -260,18 +287,41 @@ def build_message(mint, st, age_h, ai, similar, signal=""):
 
 
 # ---------- Programme principal ----------
-def main():
-    if not all([TELEGRAM_TOKEN, CHAT_ID, GROQ_API_KEY]):
-        print("❌ Il manque TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID ou GROQ_API_KEY.")
-        return
-    state = load_state()
+def explain(s, age_h):
+    """Pourquoi un token n'a pas déclenché d'alerte (pour le journal)."""
+    why = []
+    if age_h > MAX_AGE_HOURS:
+        why.append(f"trop vieux ({age_h:.0f} h)")
+    if not (MIN_MCAP <= s["mc"] <= MAX_MCAP):
+        why.append(f"MC hors limites (${s['mc']:,.0f})")
+    if age_h > EARLY_MAX_AGE_H:
+        why.append(f"signal précoce : > {EARLY_MAX_AGE_H} h")
+    if s["buys1"] + s["sells1"] < EARLY_MIN_TXNS:
+        why.append(f"{s['buys1'] + s['sells1']} transactions")
+    if s["buys1"] / max(s["sells1"], 1) < EARLY_MIN_RATIO:
+        why.append(f"achats/ventes {s['buys1']}/{s['sells1']}")
+    return ", ".join(why) or "ok"
+
+
+def cycle(state, listen_secs, first):
     now = time.time()
 
     # 1) On écoute les nouveaux tokens et on les ajoute à la liste de suivi
-    heard = asyncio.run(listen(LISTEN_SECONDS))
+    heard = asyncio.run(listen(listen_secs))
     for mint, name, symbol in heard:
         state["tracked"].setdefault(mint, [now, name, symbol])
     print(f"👂 {len(heard)} nouveau(x) token(s) entendu(s), {len(state['tracked'])} suivi(s).")
+
+    # 1 bis) 2e source : tokens mis en avant par DexScreener (gardés seulement s'ils ont moins de 12 h)
+    extra = [m for m in discover_extra() if m not in state["tracked"]] if first else []
+    extra_stats = dex_stats(extra) if extra else {}
+    added = 0
+    for m, v in extra_stats.items():
+        if v["created_ms"] and now - v["created_ms"] / 1000 < TRACK_TTL:
+            state["tracked"][m] = [v["created_ms"] / 1000, v["name"], v["symbol"]]
+            added += 1
+    if first:
+        print(f"🧭 Source DexScreener : {len(extra)} token(s) mis en avant, {added} de moins de {MAX_AGE_HOURS} h ajouté(s).")
 
     # 2) On récupère leurs stats réelles sur DexScreener
     stats = dex_stats(list(state["tracked"].keys()))
@@ -280,6 +330,10 @@ def main():
     top = sorted(((v["vol"], v["mc"], v["name"]) for v in stats.values()), reverse=True)[:3]
     for vol, mc, nm in top:
         print(f"   📈 Plus gros volume vu : {nm} | vol ${vol:,.0f} | MC ${mc:,.0f}")
+    for mint, v in sorted(((m, v) for m, v in stats.items() if m in state["tracked"]),
+                          key=lambda x: -x[1]["vol1"])[:3]:
+        age = (now - state["tracked"][mint][0]) / 3600
+        print(f"   🔬 1 h : {v['name']} | vol1h ${v['vol1']:,.0f} | âge {age:.1f} h | verdict : {classify(v, age) or explain(v, age)}")
 
     # Bilan de vie : toutes les 6 h, un message dit ce que le bot a vu, même sans alerte
     hb = state["hb"]
@@ -348,7 +402,21 @@ def main():
         sent += 1
 
     save_state(state)
-    print(f"Fin : {sent} alerte(s) envoyée(s).")
+    return sent
+
+
+def main():
+    if not all([TELEGRAM_TOKEN, CHAT_ID, GROQ_API_KEY]):
+        print("❌ Il manque TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID ou GROQ_API_KEY.")
+        return
+    state = load_state()
+    start = time.time()
+    total, first = 0, True
+    # Un passage dure ~9 minutes : écoute de 90 s, analyse, et on recommence.
+    while time.time() - start < RUN_SECONDS:
+        total += cycle(state, LISTEN_SECONDS, first) or 0
+        first = False
+    print(f"Fin : {total} alerte(s) envoyée(s).")
 
 
 if __name__ == "__main__":
